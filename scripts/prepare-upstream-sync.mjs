@@ -10,6 +10,8 @@ const missing = Symbol("missing");
 const forkOwnedFiles = [
   "AGENTS.md",
   ".github/workflows/publish.yml",
+  ".github/workflows/npm-build.yml",
+  ".github/workflows/retry-binaries.yml",
   ".release-please-manifest.json",
   "release-please-config.json",
   "CHANGELOG.md",

@@ -131,8 +131,9 @@ export class SessionOutput {
   private replayUnfinished: Set<string> | undefined;
   /** Set by the session's tasks: rewrites the live updates (see {@link OutputRoute}). */
   route: OutputRoute | undefined;
-  /** Set by the session around one message: rewrites its updates before {@link route}. */
-  rewrite: ((notification: AcpSessionNotification) => AcpSessionNotification) | undefined;
+  /** A subagent's own stream carries the launch call's `parent_tool_use_id`. */
+  private readonly subagent: boolean;
+  private readonly detached: boolean;
 
   constructor(
     readonly sessionId: string,
@@ -140,13 +141,11 @@ export class SessionOutput {
     private readonly translator: V2UpdateTranslator,
     private readonly send: (update: v2.SessionUpdate) => void,
     private readonly logger: Logger,
-    /**
-     * Whether this is a subagent's session. Its messages keep the
-     * `parent_tool_use_id` of the Agent call that launched it, and its text
-     * streams (`forwardSubagentText`).
-     */
-    private readonly subagent = false,
-  ) {}
+    { subagent = false, detached = false }: { subagent?: boolean; detached?: boolean } = {},
+  ) {
+    this.subagent = subagent;
+    this.detached = detached;
+  }
 
   /** Tool updates that a hook callback sends outside the stream (an Edit's diff). */
   private readonly hookClient = {
@@ -278,6 +277,20 @@ export class SessionOutput {
   /** Whether the stream mapped the tool call `toolCallId`, shown or routed away. */
   holds(toolCallId: string): boolean {
     return this.emittedToolCalls.has(toolCallId);
+  }
+
+  /** Whether a dispatched tool still runs outside the waiting and delegated work. */
+  hasProgressingTool(waiting: ReadonlySet<string>, excluded: ReadonlySet<string>): boolean {
+    for (const toolCallId of this.dispatched) {
+      if (
+        this.unfinished.has(toolCallId) &&
+        !waiting.has(toolCallId) &&
+        !excluded.has(toolCallId)
+      ) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /** The tool uses of the session's tool calls, by id. */
@@ -415,6 +428,8 @@ export class SessionOutput {
    * ran when Claude Code was killed, ends `failed` after the replay, as v2
    * asks of replayed work that no longer runs. The calls that the live
    * session holds open, and those in `live` (its background work), go on.
+   * A detached read keeps a tool call without a result pending, since the
+   * connection does not own the writer or know whether the call ended.
    * `running` rewrites the replayed results of that background work as live,
    * so that they do not end it (see `SessionTasks.replayedBackground`).
    */
@@ -426,7 +441,7 @@ export class SessionOutput {
   ): void {
     this.replayCleared = new Set();
     this.replayHooks = hooks;
-    const unfinished = (this.replayUnfinished = new Set());
+    const unfinished = (this.replayUnfinished = this.detached ? undefined : new Set<string>());
     try {
       for (const [index, message] of messages.entries()) {
         if (message.parent_tool_use_id !== null || isReplayHiddenMetaMessage(message)) continue;
@@ -473,6 +488,7 @@ export class SessionOutput {
       this.replayHooks = undefined;
       this.replayUnfinished = undefined;
     }
+    if (!unfinished) return;
     for (const toolCallId of unfinished) {
       if (this.unfinished.has(toolCallId) || live.has(toolCallId)) continue;
       this.send({ sessionUpdate: "tool_call_update", toolCallId, status: "failed" });
@@ -657,8 +673,7 @@ export class SessionOutput {
     // Each update is routed once the ones before it went out: a route can
     // send updates of its own, such as a child's announcement or a
     // hand-back's two messages, which then keep their place.
-    for (const original of notifications) {
-      const notification = this.rewrite ? this.rewrite(original) : original;
+    for (const notification of notifications) {
       for (const { update } of route ? route(notification) : [notification]) this.sendOne(update);
     }
   }

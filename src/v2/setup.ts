@@ -22,12 +22,12 @@ import {
   withAirMeta,
 } from "../air-extension.js";
 import {
-  aliasResumedModelRow,
-  applyAvailableModelsAllowlist,
   getAvailableModels,
   type SessionModelState,
+  sessionModelRows,
   withCurrentModelInfo,
 } from "../session-model.js";
+import type { QuerySettings } from "../query-settings.js";
 import type { SettingsManager } from "../settings.js";
 import type { SetupParams } from "./restarts.js";
 import type { V2Session } from "./session.js";
@@ -52,8 +52,9 @@ export function withClientHooks(
 /**
  * The models of a session, as the v1 core picks them: the SDK's models, with
  * a resumed session's model row under its family alias (`aliasResumedModelRow`),
- * narrowed by the settings' `availableModels` allowlist and then by the
- * provider (`narrow`), with the current model from `ANTHROPIC_MODEL`, the
+ * narrowed by the `availableModels` allowlist of `configuredSettings`, the
+ * settings that the query got, and then by the provider (`narrow`, see
+ * `sessionModelRows`), with the current model from `ANTHROPIC_MODEL`, the
  * settings' `model`, or the transcript of a resumed session
  * (`getAvailableModels`, which sets it on the query when needed), and the
  * current model's capabilities, also for a resumed model outside the
@@ -63,31 +64,28 @@ export async function sessionModels(
   query: Query,
   sdkModels: ModelInfo[],
   settings: SettingsManager,
-  narrow: (models: ModelInfo[]) => ModelInfo[],
+  narrow: (models: ModelInfo[], beforeAllowlist: ModelInfo[] | undefined) => ModelInfo[],
   narrowedByProvider: boolean,
   resumed: { model?: string } | undefined,
   sessionId: string,
   logger: Logger,
   configuredSettings?: Settings,
+  /** Claude Code's `get_settings` answer for this query (see `followQueryPolicy`). */
+  cliSettings?: QuerySettings,
 ): Promise<{
   models: SessionModelState;
   modelInfos: ModelInfo[];
   currentModelInfo: ModelInfo | undefined;
   allowlistedModelInfo: ModelInfo | undefined;
 }> {
-  const { availableModels, modelOverrides } =
-    settings.getModelSelectionSettings(configuredSettings);
   // A resumed Fable 5.2 session lists Fable 5.2 as `fable`, as a new session does.
-  const listed = aliasResumedModelRow(sdkModels, resumed?.model);
-  const allowed = Array.isArray(availableModels)
-    ? await applyAvailableModelsAllowlist(
-        listed,
-        availableModels,
-        modelOverrides,
-        settings.getManagedDeniedModels(),
-      )
-    : listed;
-  const narrowed = narrow(allowed);
+  const { models: narrowed, sdkModels: listed } = await sessionModelRows(
+    sdkModels,
+    settings,
+    configuredSettings,
+    narrow,
+    resumed?.model,
+  );
   const models = await getAvailableModels(
     query,
     narrowed,
@@ -98,6 +96,7 @@ export async function sessionModels(
     sessionId,
     resumed?.model,
     narrowedByProvider,
+    cliSettings,
   );
   return { models, ...withCurrentModelInfo(narrowed, listed, models.currentModelId) };
 }
@@ -126,13 +125,18 @@ export function replayEndUpdate(
 }
 
 /**
- * Starts OAuth for the setup request's MCP servers that need it, once the
- * setup response is sent: v2 asks for no elicitation before it. The handler
- * returns the response right after this call, and the SDK writes it before a
- * timer runs. Nothing else orders the two. A restart calls it on the new
- * query too: closing the old one withdrew the old one's OAuth runs.
+ * Starts OAuth for the setup request's MCP servers that need it, and Remote
+ * Control for a query that Claude Code asked to start with it, once the setup
+ * response is sent: v2 asks for no elicitation before it, and the Remote
+ * Control notice belongs after it. The handler returns the response right
+ * after this call, and the SDK writes it before a timer runs. Nothing else
+ * orders the two. A restart calls it on the new query too: closing the old
+ * one withdrew the old one's OAuth runs. The restart starts Remote Control
+ * itself, before the prompts that wait for it (see `restarts.ts`), so the
+ * timer's connect finds the request used up then.
  */
 export function afterSetupResponse(session: V2Session, params: SetupParams): void {
+  setTimeout(() => session.connectRemoteControlAtStartup(), 0);
   // The setup already rejected servers of an unknown transport.
   const names = (params.mcpServers ?? []).flatMap((server) =>
     typeof server.name === "string" ? [server.name] : [],
