@@ -1,14 +1,23 @@
+import type { AcpClient } from "./acp-client.js";
 import type { Query, SDKControlGetUsageResponse } from "@anthropic-ai/claude-agent-sdk";
 import { parseUsageResponse } from "./usage-markdown.js";
 import type { Logger } from "./logger.js";
 import { raceTimeoutAndAbort } from "./utils.js";
 
-/** Notification that pushes {@link AccountLimits} to the client. The limits
- *  belong to the account, so they travel on the connection, not on a session. */
-export const ACCOUNT_LIMITS_UPDATE_METHOD = "_claude/accountLimits";
+/** Send a single connection notification in the namespace the client understands. */
+function accountLimitsUpdateMethod(openaide: unknown): string {
+  return typeof openaide === "object" &&
+    openaide !== null &&
+    "accountLimits" in openaide &&
+    openaide.accountLimits === true
+    ? "_openaide/accountLimits"
+    : "_claude/accountLimits";
+}
 
 /** Request that reads {@link AccountLimits} on demand; it needs no session. */
-export const ACCOUNT_LIMITS_READ_METHOD = "_claude/accountLimits/read";
+export const ACCOUNT_LIMITS_READ_METHOD = "_openaide/accountLimits/read";
+/** Older clients still use the Claude-specific request and notification. */
+export const LEGACY_ACCOUNT_LIMITS_READ_METHOD = "_claude/accountLimits/read";
 
 const ACCOUNT_LIMITS_TIMEOUT_MS = 5_000;
 
@@ -31,8 +40,38 @@ export type AccountLimits = {
 };
 
 /** Answer to {@link ACCOUNT_LIMITS_READ_METHOD} and payload of
- *  {@link ACCOUNT_LIMITS_UPDATE_METHOD}. */
+ *  {@link accountLimitsUpdateMethod}. */
 export type AccountLimitsReadResponse = { accountLimits: AccountLimits | null };
+
+/** A failed connection notification must never fail the turn that triggered it. */
+export async function sendAccountLimits(
+  client: Pick<AcpClient, "extNotification">,
+  openaide: unknown,
+  limits: AccountLimits,
+  logger: Logger,
+): Promise<void> {
+  const method = accountLimitsUpdateMethod(openaide);
+  const started = Date.now();
+  const operation = { method, attempt: 1 };
+  logger.log("accountLimits.update", { ...operation, phase: "start" });
+  try {
+    await client.extNotification(method, { accountLimits: limits });
+    logger.log("accountLimits.update", {
+      ...operation,
+      phase: "terminal",
+      outcome: "sent",
+      durationMs: Date.now() - started,
+    });
+  } catch {
+    logger.error("accountLimits.update", {
+      ...operation,
+      phase: "terminal",
+      outcome: "failed",
+      errorKind: "delivery",
+      durationMs: Date.now() - started,
+    });
+  }
+}
 
 /** Null when plan rate limits do not apply (API key, Bedrock, Vertex). */
 export function accountLimitsFromUsage(usage: SDKControlGetUsageResponse): AccountLimits | null {
@@ -90,8 +129,8 @@ export async function readAccountLimits(
       return null;
     }
     return accountLimitsFromUsage(usage);
-  } catch (error) {
-    logger.error(`Account limits read failed: ${error}`);
+  } catch {
+    logger.error("accountLimits.read", { errorKind: "usage_request" });
     return null;
   }
 }
@@ -120,15 +159,15 @@ export async function readAccountLimitsWithoutSession(
   try {
     query = await openQuery(prompt);
     return await readAccountLimits(query, new AbortController().signal, logger);
-  } catch (error) {
-    logger.error(`Account limits read could not start: ${error}`);
+  } catch {
+    logger.error("accountLimits.read", { errorKind: "query_start" });
     return null;
   } finally {
     release();
     try {
       query?.close();
-    } catch (error) {
-      logger.error(`Account limits query did not close: ${error}`);
+    } catch {
+      logger.error("accountLimits.read", { errorKind: "query_close" });
     }
   }
 }
