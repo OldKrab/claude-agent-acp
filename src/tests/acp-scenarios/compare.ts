@@ -12,13 +12,16 @@
  *   change since the previous report of the same tool call. An update with
  *   nothing new is not sent. ACP does not merge `_meta` keys, so every
  *   `_meta` key that origin/main sent must still be there.
+ * - An MCP tool call, including one in a permission request, has title
+ *   `server: tool` where origin/main used the programmatic name as its title.
  * - A `compaction_update` leaves out a summary whose text is the same as the
  *   `compaction_summary_chunk` text that went out before it.
  * - A subagent message or thought is not sent again in full when the chunks
  *   of the same message that went out before it hold the same text.
- * - An `available_commands_update` also lists the `mcp` command of the
- *   adapter (see {@link ADAPTER_COMMANDS}), when origin/main did not list
- *   `mcp`. The adapter replaces the text of `/mcp` for every client.
+ * - An `available_commands_update` also lists the `mcp` and `plugin`
+ *   commands of the adapter (see {@link ADAPTER_COMMANDS}), when origin/main
+ *   did not list them. The adapter replaces the text of `/mcp` for every
+ *   client, and serves `/plugin`, which Claude Code refuses in SDK mode.
  * - The `initialize` response does not advertise
  *   `agentCapabilities.sessionCapabilities.subagents`: the subagents RFD has
  *   only the client capability, and only AIR's draft keeps the agent one.
@@ -28,6 +31,9 @@
  * - The `initialize` response also advertises `agentCapabilities.auth.status`,
  *   which origin/main did not: the agent now answers `auth/status` and sends
  *   `auth/status_update`.
+ * - The `initialize` response also advertises `agentCapabilities.quota`,
+ *   which origin/main did not: the agent now answers `quota/status` and sends
+ *   `quota/status_update`.
  * - The `initialize` response also advertises
  *   `agentCapabilities.sessionCapabilities.status`, which origin/main did
  *   not: the agent now serves `session/status`.
@@ -38,6 +44,8 @@
  *   `agentCapabilities.sessionCapabilities.options`, which origin/main did
  *   not: the agent now serves `session/options` and takes `configOptions` on
  *   session setup requests.
+ * - The `initialize` response also advertises `_meta.sessionRead` for
+ *   `_session/read`.
  * - The `initialize` response also advertises
  *   `agentCapabilities.mcpCapabilities.acp`, which origin/main did not: the
  *   agent now takes MCP servers that the client serves over the ACP
@@ -70,7 +78,7 @@ export const AIR_ONLY_META_KEYS = new Set([
 export const AIR_ONLY_CLAUDE_CODE_KEYS = new Set(["title", "subagent", "skill", "skillPath"]);
 
 /** The names of the commands that the adapter adds to `available_commands_update`. */
-export const ADAPTER_COMMANDS = new Set(["mcp"]);
+export const ADAPTER_COMMANDS = new Set(["mcp", "plugin"]);
 
 /** The tool call fields that an update replaces as a whole. */
 const REPLACED_FIELDS = [
@@ -187,6 +195,21 @@ function updateOf(record: Recorded): Json | undefined {
   return (record.payload as { update: Json }).update;
 }
 
+/** Changes only a baseline tool call's title, not its name or raw input. */
+function withMcpToolTitle(record: Recorded): Recorded {
+  if (record.kind !== "sessionUpdate" && record.kind !== "requestPermission") return record;
+  const payload = record.payload as Json;
+  const key = record.kind === "requestPermission" ? "toolCall" : "update";
+  const call = payload[key] as Json | undefined;
+  if (!call?.toolCallId || typeof call.title !== "string") return record;
+  const meta = call._meta as { claudeCode?: { toolName?: string } } | undefined;
+  if (call.title !== (call.name ?? meta?.claudeCode?.toolName)) return record;
+  const [prefix, server, ...rest] = call.title.split("__");
+  const tool = rest.join("__");
+  if (prefix !== "mcp" || !server || !tool) return record;
+  return { ...record, payload: { ...payload, [key]: { ...call, title: `${server}: ${tool}` } } };
+}
+
 /** The key and the text of a subagent message or thought chunk. */
 function subagentChunk(update: Json | undefined): { key: string; text: string } | undefined {
   if (
@@ -281,6 +304,27 @@ function withoutAgentCapability(record: Recorded, group: string, key: string): R
   } as Recorded;
 }
 
+/** `record` without `agentCapabilities.<key>`, when it is an `initialize` response. */
+function withoutTopLevelAgentCapability(record: Recorded, key: string): Recorded {
+  if (record.kind !== "initialize") return record;
+  const payload = record.payload as Json;
+  const agent = payload.agentCapabilities as Json | undefined;
+  if (!agent || !(key in agent)) return record;
+  return {
+    ...record,
+    payload: { ...payload, agentCapabilities: without(agent, key) },
+  } as Recorded;
+}
+
+/** Drops the new `_session/read` capability from an `initialize` response. */
+function withoutSessionReadCapability(record: Recorded): Recorded {
+  if (record.kind !== "initialize") return record;
+  const payload = record.payload as Json;
+  const meta = payload._meta as Json | undefined;
+  if (!meta || !("sessionRead" in meta)) return record;
+  return { ...record, payload: { ...payload, _meta: without(meta, "sessionRead") } };
+}
+
 /**
  * Returns the differences between the baseline and the current traffic that
  * the compatibility rule does not allow. An empty list means compatible.
@@ -290,24 +334,28 @@ export function compareWithBaseline(baseline: Recorded[], traffic: Recorded[]): 
     .map((record) =>
       withoutSessionCapabilities(withoutAirOnlyKeys(record) as Recorded, ["subagents"]),
     )
+    .map(withMcpToolTitle)
     .filter((record) => {
       const update = updateOf(record);
       return !(update?.sessionUpdate === "session_info_update" && Object.keys(update).length === 1);
     });
-  const current = withoutSessionStateNotifications(
-    withoutSandboxNetworkSettlements(
-      traffic.map((record) =>
-        withoutAgentCapability(
+  const current = withoutSandboxNetworkSettlements(
+    withoutSessionStateNotifications(traffic)
+      .map(withoutSessionReadCapability)
+      .map((record) =>
+        withoutTopLevelAgentCapability(
           withoutAgentCapability(
-            withoutSessionCapabilities(record, ["systemPrompt", "status", "title", "options"]),
-            "auth",
-            "status",
+            withoutAgentCapability(
+              withoutSessionCapabilities(record, ["systemPrompt", "status", "title", "options"]),
+              "auth",
+              "status",
+            ),
+            "mcpCapabilities",
+            "acp",
           ),
-          "mcpCapabilities",
-          "acp",
+          "quota",
         ),
       ),
-    ),
   );
   const violations: string[] = [];
   const state = new Map<string, Map<string, string>>();

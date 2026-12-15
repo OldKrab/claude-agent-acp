@@ -21,32 +21,52 @@ import {
 } from "@agentclientprotocol/sdk/unstable";
 import * as v2 from "@agentclientprotocol/sdk/experimental/v2/unstable";
 import {
-  deleteSession,
   getSessionMessages,
   listSessions,
   query,
   type Options,
+  type PermissionMode,
   type Query,
+  type SDKRateLimitInfo,
   type SDKUserMessage,
   type SessionMessage,
 } from "@anthropic-ai/claude-agent-sdk";
 import packageJson from "../../package.json" with { type: "json" };
+import { sessionAdapterOptions } from "../adapter-command.js";
 import { messageIdForGrouping } from "../sdk-to-acp.js";
 import type { Logger } from "../logger.js";
 import { customAgents } from "../session-config-options.js";
-import { restrictedChild } from "../acp-subagents.js";
+import { startsWithRemoteControl } from "../remote-control.js";
+import { AnnouncedChildren, restrictedChild } from "../acp-subagents.js";
 import { claudeCliPath, cliDelivery } from "../claude-cli.js";
 import { clientSystemPrompt, sessionSystemPrompt } from "../client-system-prompt.js";
 import type { ElicitationSupport } from "../elicitation.js";
 import { forkSession } from "../fork-session.js";
+import {
+  parseProviderModelsRequest,
+  PROVIDER_MODELS_METHOD,
+  providerModels,
+  type ProviderModelsRequest,
+  type ProviderModelsResponse,
+} from "../known-models.js";
 import { supportsMcpOAuth } from "../mcp-oauth.js";
-import { McpOverAcp, sdkMcpServers } from "../mcp-servers.js";
-import { ALLOW_BYPASS, autoModeDisabled } from "../permissions/modes.js";
+import {
+  McpOverAcp,
+  mcpServerNames,
+  refusedMcpServers,
+  type SdkMcpServers,
+  sdkMcpServers,
+  startAroundRefusedMcpServers,
+} from "../mcp-servers.js";
+import { ALLOW_BYPASS, AUTO_MODE_ASKS, autoModeDisabled } from "../permissions/modes.js";
+import { followQueryPolicy } from "../query-settings.js";
 import {
   clientTakesPromptSuggestions,
   promptSuggestionOptions,
   type PromptSuggestionForms,
 } from "../prompt-suggestions.js";
+import { applyProviderRoute, sessionSettings } from "../providers.js";
+import { QuotaStatusReporter } from "../quota-status.js";
 import {
   readHistoryAcrossCompactions,
   readResumedTail,
@@ -54,13 +74,38 @@ import {
 } from "../resumed-session.js";
 import { mergeEffortSettings } from "../session-effort.js";
 import { configuredSettings, resolveThinkingConfig } from "../session-env.js";
-import { resolveInitialPermissionMode } from "../session-mode.js";
+import { resolveInitialPermissionMode, startModeUnderPolicy } from "../session-mode.js";
+import {
+  SESSION_READ_METHOD,
+  SESSION_READ_SUBAGENTS_CAPABILITY,
+  SessionReads,
+} from "../session-read.js";
+import { cutAtRewindPoint, prepareRewoundResume } from "../session-rewind.js";
 import { sanitizeTitle } from "../session-titles.js";
 import { renameSession } from "../session-index/rename.js";
+import { V2SessionIndex } from "./session-index.js";
 import {
+  LIST_CHANGES_METHOD,
+  LIST_SUBSCRIBE_METHOD,
+  LIST_UNSUBSCRIBE_METHOD,
+  parseListSubscribeRequest,
+  parseListUnsubscribeRequest,
+  type ListSubscribeRequest,
+  type ListSubscribeResponse,
+  type ListUnsubscribeRequest,
+} from "../session-index/list-subscriptions.js";
+import {
+  SESSION_ARCHIVE_METHOD,
+  SESSION_BATCH_GET_METHOD,
+  parseBatchGetSessionsRequest,
+  type BatchGetSessionsRequest,
+  type BatchGetSessionsResponse,
+  SESSION_UNARCHIVE_METHOD,
+  SESSION_RENAME_METHOD,
+  parseSessionIdRequest,
+  type SessionIdRequest,
+  type RenameSessionRequest,
   parseRenameSessionRequest,
-  transcriptWriter,
-  type SessionIndexService,
 } from "../session-index/service.js";
 import { SettingsManager } from "../settings.js";
 import { STARTUP_FAILURE_RESULTS_ENV, startupFailureError } from "../startup-failure.js";
@@ -86,16 +131,16 @@ import { ReplayHolds } from "./replay-hold.js";
 import { reportHooks } from "./reports.js";
 import { savedSessionStatus } from "../session-status.js";
 import { SessionRestarts, type SetupParams } from "./restarts.js";
+import { renderSessionRead } from "./session-read.js";
 import { V2Session, type SessionConnection } from "./session.js";
 import {
   afterSetupResponse,
   clientOptions,
-  REPLAY_COMPLETE,
   replayEndUpdate,
   sessionModels,
   withClientHooks,
 } from "./setup.js";
-import type { SubagentReplay } from "./subagent-replay.js";
+import { replaySessionHistory, type SubagentReplay } from "./subagent-replay.js";
 import { SubscriptionGuard } from "./subscription-guard.js";
 
 /** The sessions per `session/list` page. */
@@ -104,6 +149,15 @@ const SESSION_LIST_PAGE_SIZE = 1000;
 /** What the owner of the process holds of the agent: its shutdown. */
 export interface AgentHandle {
   dispose(): Promise<void>;
+}
+
+/** How a session's query starts, beyond its setup request. */
+interface StartOptions {
+  /**
+   * A fork's: the mode of its live source session. It wins over the mode
+   * that the transcript records, as an explicit mode does on v1.
+   */
+  permissionMode?: PermissionMode;
 }
 
 /** The ACP v2 surface, for one connection. */
@@ -125,15 +179,56 @@ export function v2AgentApp(
       .onRequest(v2.methods.agent.auth.login, ({ params }) => agent.auth.login(params))
       .onRequest(v2.methods.agent.auth.logout, () => agent.auth.logout())
       .onRequest(v2.methods.agent.auth.status, () => agent.auth.authStatus())
+      .onRequest(v2.methods.agent.quota.status, () => agent.quotaStatus())
       .onRequest(v2.methods.agent.providers.list, () => agent.auth.listProviders())
       .onRequest(v2.methods.agent.providers.set, ({ params }) => agent.auth.setProvider(params))
       .onRequest(v2.methods.agent.providers.disable, ({ params }) =>
         agent.auth.disableProvider(params),
       )
+      .onRequest<ProviderModelsRequest, ProviderModelsResponse>(
+        PROVIDER_MODELS_METHOD,
+        parseProviderModelsRequest,
+        ({ params }) => providerModels(params, logger ?? console),
+      )
       .onRequest(v2.methods.agent.session.new, ({ params }) => agent.newSession(params))
       .onRequest(v2.methods.agent.session.resume, ({ params }) => agent.resumeSession(params))
+      .onRequest(
+        SESSION_READ_METHOD,
+        (params) => params,
+        ({ params, signal }) => agent.readSession(params, signal),
+      )
       .onRequest(v2.methods.agent.session.fork, ({ params }) => agent.forkSession(params))
       .onRequest(v2.methods.agent.session.list, ({ params }) => agent.listSessions(params))
+      .onRequest<BatchGetSessionsRequest, BatchGetSessionsResponse>(
+        SESSION_BATCH_GET_METHOD,
+        { parse: parseBatchGetSessionsRequest },
+        ({ params, signal }) => agent.sessionIndex.batchGet(params, signal),
+      )
+      .onRequest<ListSubscribeRequest, ListSubscribeResponse>(
+        LIST_SUBSCRIBE_METHOD,
+        { parse: parseListSubscribeRequest },
+        ({ params }) => agent.sessionIndex.subscribeList(params),
+      )
+      .onRequest<ListUnsubscribeRequest, Record<string, never>>(
+        LIST_UNSUBSCRIBE_METHOD,
+        { parse: parseListUnsubscribeRequest },
+        ({ params }) => agent.sessionIndex.unsubscribeList(params),
+      )
+      .onRequest<RenameSessionRequest, Record<string, never>>(
+        SESSION_RENAME_METHOD,
+        { parse: parseRenameSessionRequest },
+        ({ params }) => agent.sessionIndex.rename(params),
+      )
+      .onRequest<SessionIdRequest, Record<string, never>>(
+        SESSION_ARCHIVE_METHOD,
+        { parse: parseSessionIdRequest },
+        ({ params }) => agent.sessionIndex.archive(params),
+      )
+      .onRequest<SessionIdRequest, Record<string, never>>(
+        SESSION_UNARCHIVE_METHOD,
+        { parse: parseSessionIdRequest },
+        ({ params }) => agent.sessionIndex.unarchive(params),
+      )
       .onRequest(v2.methods.agent.session.close, ({ params }) => agent.closeSession(params))
       .onRequest(v2.methods.agent.session.status, ({ params }) => agent.sessionStatus(params))
       .onRequest(v2.methods.agent.session.options, ({ params }) => agent.sessionOptions(params))
@@ -142,7 +237,9 @@ export function v2AgentApp(
       .onRequest(v2.methods.agent.session.setConfigOption, ({ params }) =>
         agent.setConfigOption(params),
       )
-      .onRequest(v2.methods.agent.session.prompt, ({ params }) => agent.prompt(params))
+      .onRequest(v2.methods.agent.session.prompt, ({ params, signal }) =>
+        agent.prompt(params, signal),
+      )
       .onRequest(v2.methods.agent.terminal.cancel, ({ params }) =>
         agent.cancelItem(params.sessionId, { terminalId: params.terminalId }),
       )
@@ -178,6 +275,7 @@ class V2Agent implements AgentHandle, SessionConnection {
    * response, and nothing of the session after it.
    */
   private readonly resuming = new Map<string, Set<Promise<unknown>>>();
+  private readonly sessionReads = new SessionReads();
   /** What the resumes that replay hold back until their `replay_complete` (see `replay-hold.ts`). */
   private readonly replays = new ReplayHolds();
   /**
@@ -187,14 +285,20 @@ class V2Agent implements AgentHandle, SessionConnection {
    * session whose query ended, keep the record.
    */
   private readonly promptKeys = new Map<string, PromptKeys>();
+  /**
+   * The subagent sessions that the sessions announced, from each one's
+   * `subagent_update` to the `session/close` of its root or the end of the
+   * connection (see `AnnouncedChildren`).
+   */
+  private readonly children = new AnnouncedChildren();
   readonly translator = new V2UpdateTranslator();
   readonly auth: V2Auth;
+  private readonly quota: QuotaStatusReporter;
   /** The `--hide-claude-auth` subscription guard (see `subscription-guard.ts`). */
   private readonly guard: SubscriptionGuard;
   /** The restarts of the sessions' queries, for a new route or account (see `restarts.ts`). */
   private readonly restarts: SessionRestarts;
-  /** The transcript writes of `session/set_title`, made at its first call (see `transcriptWriter`). */
-  private transcripts: SessionIndexService | undefined;
+  readonly sessionIndex: V2SessionIndex;
   /** What the client declared in `initialize`. */
   private clientCapabilities: v2.ClientCapabilities | null | undefined;
   /** The elicitation modes that the client advertised in `initialize`. */
@@ -210,9 +314,41 @@ class V2Agent implements AgentHandle, SessionConnection {
     /** Serves the client's `acp` MCP servers to Claude Code (see `mcp-servers.ts`). */
     private readonly mcp: McpOverAcp,
   ) {
+    this.sessionIndex = new V2SessionIndex({
+      logError: (message, error) => logger.error(`[session-index] ${message}:`, error),
+      liveSessionState: (id) => this.restarts.indexSession(id)?.indexState(),
+      loaded: (id) => this.sessions.get(id)?.reports.retitled(),
+      settled: async (id) => {
+        await this.setupSettled(id);
+        await this.restarts.settled(id);
+      },
+      close: (id) => this.closeSession({ sessionId: id }),
+      setTitle: (params) => this.setTitle(params),
+      send: (notification) => this.send(notification),
+      notifyListChanges: (changes) => this.ctx.notify(LIST_CHANGES_METHOD, changes),
+      interrupt: (id) =>
+        this.sessions.get(id)?.cancel({ awaitInterrupt: false }) ?? Promise.resolve(),
+      isUnwritten: (id) => this.sessions.get(id)?.isUnwritten() ?? false,
+      assertRoot: (id, method) => {
+        if (this.children.has(id)) throw restrictedChild(id, method);
+      },
+      retained: (id) => this.sessions.has(id) || this.stopped.has(id),
+    });
     this.auth = new V2Auth(ctx, logger, {
       routeChanged: () => this.restarts.reroute(),
+      modelListChanged: () => {
+        const provider = this.auth.routing().provider;
+        if (!provider) return this.restarts.reroute();
+        return this.restarts.refreshModels((session) => session.refreshModels(provider));
+      },
+      accountChanged: () => this.quota.reset(),
       probed: (kind) => this.guard.probed(kind),
+    });
+    this.quota = new QuotaStatusReporter({
+      push: (status) => ctx.notify(v2.methods.client.quota.statusUpdate, status),
+      logger,
+      liveQuery: () =>
+        [...this.sessions.values()].findLast((session) => session.liveQuery)?.liveQuery,
     });
     this.guard = new SubscriptionGuard(this.auth, logger, (sessionId) =>
       this.restarts.accountMayHaveChanged(sessionId),
@@ -233,6 +369,7 @@ class V2Agent implements AgentHandle, SessionConnection {
                   error.data,
                 )
               : "Claude Code could not start again. Resume the session to continue.",
+            true,
           );
         }
       },
@@ -244,14 +381,31 @@ class V2Agent implements AgentHandle, SessionConnection {
 
   /** Sends the update, after the `replay_complete` of a replay that holds it (see {@link heldBy}). */
   send(notification: v2.UpdateSessionNotification): void {
+    // Before the client can name the child that a `subagent_update` announces.
+    this.children.sending(notification);
     const send = () => {
+      // When the update goes out, after a replay that holds it: an MCP request
+      // names no child session whose `subagent_update` still waits.
+      this.mcp.sending(notification);
       this.ctx.notify(v2.methods.client.session.update, notification).catch((error) => {
         this.logger.error(`Failed to send a ${notification.update.sessionUpdate} update:`, error);
       });
     };
     const held = this.heldBy(notification.sessionId);
     if (held === undefined) send();
-    else this.replays.defer(held, send);
+    else this.replays.defer(held, send, notification.sessionId);
+  }
+
+  sessionTurnStarted(sessionId: string): void {
+    this.sessionIndex.onTurnStarted(sessionId);
+  }
+
+  clientTitle(title: string): string {
+    return this.sessionIndex.clientTitle(title);
+  }
+
+  sessionIndexChanged(sessionId: string): void {
+    this.sessionIndex.onOwnSessionChanged(sessionId);
   }
 
   /**
@@ -277,12 +431,16 @@ class V2Agent implements AgentHandle, SessionConnection {
     send: () => Promise<T>,
   ): Promise<T> {
     const held = sessionId === undefined ? undefined : this.heldBy(sessionId);
-    if (held === undefined) return send();
+    if (sessionId === undefined || held === undefined) return send();
     return new Promise((resolve, reject) =>
-      this.replays.defer(held, () => {
-        if (signal.aborted) reject(new Error("The request was withdrawn"));
-        else send().then(resolve, reject);
-      }),
+      this.replays.defer(
+        held,
+        () => {
+          if (signal.aborted) reject(new Error("The request was withdrawn"));
+          else send().then(resolve, reject);
+        },
+        sessionId,
+      ),
     );
   }
 
@@ -317,15 +475,21 @@ class V2Agent implements AgentHandle, SessionConnection {
     return this.ctx.notify(v2.methods.client.elicitation.complete, params);
   }
 
-  ended(session: V2Session): void {
+  ended(session: V2Session, cancelled: boolean): void {
     // The old query of a restart that replaced it already.
     if (this.sessions.get(session.sessionId) !== session) return;
-    this.stop(session.sessionId, "Claude Code stopped. Resume the session to continue.");
+    this.stop(
+      session.sessionId,
+      "Claude Code stopped. Resume the session to continue.",
+      !cancelled,
+    );
   }
 
   /** The session's query ended: a later `session/resume` starts it again from its transcript. */
-  private stop(sessionId: string, reason: string | RequestError): void {
+  private stop(sessionId: string, reason: string | RequestError, queryFailed: boolean): void {
     this.sessions.delete(sessionId);
+    if (queryFailed) this.sessionIndex.onQueryFailed(sessionId);
+    else this.sessionIndex.onTeardown(sessionId);
     this.stopped.set(sessionId, reason);
     this.translator.forget(sessionId);
     this.auth.sessionEnded(sessionId);
@@ -337,6 +501,18 @@ class V2Agent implements AgentHandle, SessionConnection {
     this.guard.signedOut(sessionId);
   }
 
+  rateLimit(info: SDKRateLimitInfo): Promise<void> | undefined {
+    return this.quota.noteRateLimit(info);
+  }
+
+  quotaExceeded(rateLimit: SDKRateLimitInfo, message?: string): RequestError {
+    return this.quota.exceededError(rateLimit, message);
+  }
+
+  quotaStatus(): Promise<v2.QuotaStatusResponse> {
+    return this.quota.status();
+  }
+
   // --- Requests --------------------------------------------------------------
 
   /**
@@ -345,6 +521,7 @@ class V2Agent implements AgentHandle, SessionConnection {
    */
   initialize(request: v2.InitializeRequest): v2.InitializeResponse {
     this.clientCapabilities = request.capabilities;
+    this.sessionIndex.initialize(request.capabilities);
     this.elicitation = {
       form: request.capabilities?.elicitation?.form != null,
       url: request.capabilities?.elicitation?.url != null,
@@ -355,9 +532,9 @@ class V2Agent implements AgentHandle, SessionConnection {
       update: clientTakesPromptSuggestions(request.capabilities?.session),
     };
     const { authMethods, auth, _meta } = this.auth.initialize(request.capabilities);
-    const airMeta = airInitializeMeta(this.air);
+    const airMeta = airInitializeMeta(this.air, ...this.sessionIndex.capabilities());
     return {
-      ...(airMeta ? { _meta: airMeta } : {}),
+      _meta: { ...airMeta, sessionRead: SESSION_READ_SUBAGENTS_CAPABILITY },
       protocolVersion: v2.PROTOCOL_VERSION,
       info: { name: packageJson.name, title: "Claude Agent", version: packageJson.version },
       capabilities: {
@@ -365,11 +542,33 @@ class V2Agent implements AgentHandle, SessionConnection {
         // `providers/list`, `set`, and `disable`, served for every client.
         providers: {},
         auth,
-        // A prompt that comes while Claude works waits in Claude Code's queue.
-        _meta: { claudeCode: { promptQueueing: true }, ..._meta },
+        // `quota/status` and `quota/status_update`.
+        quota: {},
+        _meta,
       },
       authMethods,
     };
+  }
+
+  async readSession(params: unknown, signal: AbortSignal): Promise<{ cursorId?: string }> {
+    const sessionId = (params as { sessionId?: unknown } | null | undefined)?.sessionId;
+    if (typeof sessionId === "string" && this.children.has(sessionId)) {
+      throw restrictedChild(sessionId, "read");
+    }
+    const capabilities = this.clientCapabilities;
+    return this.sessionReads.read(params, {
+      protocol: 2,
+      capabilities,
+      cursors: true,
+      signal,
+      isOpen: (sessionId) =>
+        this.sessions.has(sessionId) || this.stopped.has(sessionId) || this.starting.has(sessionId),
+      subagents: true,
+      replay: (sessionId, cwd, observeStorage, scope) =>
+        renderSessionRead(sessionId, cwd, this.logger, capabilities, observeStorage, scope),
+      send: (frame) =>
+        this.ctx.notify(v2.methods.client.session.update, frame as v2.UpdateSessionNotification),
+    });
   }
 
   /**
@@ -386,9 +585,9 @@ class V2Agent implements AgentHandle, SessionConnection {
    * order but the number of promise hops (v2 allows either), and the golden
    * files of the scenarios (`acp-scenarios-v2.test.ts`) hold it.
    */
-  prompt(params: v2.PromptRequest): Promise<v2.PromptResponse> {
+  prompt(params: v2.PromptRequest, signal: AbortSignal): Promise<v2.PromptResponse> {
     const prompt = () =>
-      this.session(params.sessionId, "prompt").prompt(params, (query) =>
+      this.session(params.sessionId, "prompt").prompt(params, signal, (query) =>
         this.guard.beforePrompt(params.sessionId, query),
       );
     try {
@@ -413,20 +612,37 @@ class V2Agent implements AgentHandle, SessionConnection {
 
   /**
    * Copies the session's transcript into a new session (`forkSession`), and
-   * starts it from the copy, so the client can prompt it at once. The
-   * request's `configOptions` are set on the fork, over what the copy starts
-   * with.
+   * starts it from the copy, so the client can prompt it at once. It starts
+   * in the permission mode of the source session when that session is live
+   * here (a mode the fork cannot run falls back as at any start), else in the
+   * mode the transcript records. The request's `configOptions` are set on the
+   * fork, over what the copy starts with.
    */
-  async forkSession(params: v2.ForkSessionRequest): Promise<v2.ForkSessionResponse> {
-    if (this.ownerOfChild(params.sessionId)) throw restrictedChild(params.sessionId, "fork");
+  forkSession(params: v2.ForkSessionRequest): Promise<v2.ForkSessionResponse> {
+    return this.sessionIndex.forking(params.sessionId, () => this.fork(params));
+  }
+
+  private async fork(params: v2.ForkSessionRequest): Promise<v2.ForkSessionResponse> {
+    if (this.children.has(params.sessionId)) throw restrictedChild(params.sessionId, "fork");
     // Rejects bad `configOptions`, a bad `cwd` or MCP server before the transcript is copied.
     const initial = initialConfigRequests(params.sessionId, params.configOptions);
     await validatedSetup(params);
+    // A restart sets the live mode on its new query only after that query starts.
+    await this.restarts.settled(params.sessionId);
+    // `session/set_mode` and the `mode` option reach the transcript only with
+    // the next prompt, so the copy can record a mode that the user has left.
+    const source = this.sessions.get(params.sessionId)?.config;
+    const permissionMode = source?.currentMode() as PermissionMode | undefined;
+    const prePlanMode = source?.prePlanMode();
     const { sessionId } = await forkSession(v1ForkSessionRequest(params), {
       logger: this.logger,
       messageIdForGrouping,
     });
-    const session = await this.startSession(sessionId, params, sessionId);
+    this.sessionIndex.onForkCreated(params.sessionId, sessionId);
+    const session = await this.startSession(sessionId, params, sessionId, undefined, {
+      permissionMode,
+    });
+    session.config.keepPrePlanMode(prePlanMode);
     // The entries are the fork's: only the copy gave it its id.
     await session.setInitialConfigOptions(initial.map((entry) => ({ ...entry, sessionId })));
     const response = { sessionId, ...(await this.setupFields(session)) };
@@ -450,7 +666,7 @@ class V2Agent implements AgentHandle, SessionConnection {
    */
   resumeSession(params: v2.ResumeSessionRequest): Promise<v2.ResumeSessionResponse> {
     const { sessionId } = params;
-    const run = this.resume(params);
+    const run = this.sessionReads.transition(sessionId, "open", () => this.resume(params));
     let runs = this.resuming.get(sessionId);
     if (!runs) this.resuming.set(sessionId, (runs = new Set()));
     runs.add(run);
@@ -471,7 +687,7 @@ class V2Agent implements AgentHandle, SessionConnection {
         `Replaying from a ${replayFrom.type} cursor is not supported`,
       );
     }
-    if (this.ownerOfChild(sessionId)) throw restrictedChild(sessionId, "resume");
+    if (this.children.has(sessionId)) throw restrictedChild(sessionId, "resume");
     const initial = initialConfigRequests(sessionId, params.configOptions);
     // No await before it: nothing of the session goes out between the request and the hold.
     const release = replayFrom != null ? this.replays.begin(sessionId) : undefined;
@@ -495,8 +711,14 @@ class V2Agent implements AgentHandle, SessionConnection {
     const { sessionId, replayFrom } = params;
     // The replay: the messages before each compaction too, unless reading them fails.
     const acrossCompactions = (chain: Promise<SessionMessage[]>, cwd: string) => {
-      const messages = chain.then((read) =>
-        readHistoryAcrossCompactions(sessionId, read, this.logger, cwd),
+      // The rewind cut comes first: the dropped turns get no replay and no cursor.
+      const messages = chain.then(async (read) =>
+        readHistoryAcrossCompactions(
+          sessionId,
+          await cutAtRewindPoint(sessionId, read, this.logger),
+          this.logger,
+          cwd,
+        ),
       );
       // A resume that fails before the replay leaves them unawaited.
       chain.catch(() => {});
@@ -525,17 +747,44 @@ class V2Agent implements AgentHandle, SessionConnection {
       // session's.
       const request = await validatedSetup(params);
       assertCwdOf(session, request.cwd, "resume it");
-      const served = await this.sdkMcpServers(sessionId, request.mcpServers);
-      await session.setMcpServers(
-        { ...clientOptions(params._meta)?.mcpServers, ...served.configs },
-        served.unserved,
-      );
       if (!sameDirectories(request.additionalDirectories ?? [], session.additionalDirectories)) {
-        // The SDK cannot change them on a running query: it restarts with
-        // them at its next turn boundary (see `restarts.ts`).
-        this.restarts.rootsChanged(sessionId, params);
+        // Claude Code cannot replace launch roots while work or requests remain.
+        if (!session.canReplaceRoots()) {
+          throw RequestError.invalidParams(
+            { additionalDirectories: request.additionalDirectories ?? [] },
+            "Workspace roots cannot change while work or input requests remain. Resume with the current roots, or try again after work ends.",
+          );
+        }
+        await this.restarts.rootsChanged(sessionId, params);
+        session = this.sessions.get(sessionId);
+        if (
+          !session ||
+          !sameDirectories(request.additionalDirectories ?? [], session.additionalDirectories)
+        ) {
+          throw RequestError.internalError(
+            { sessionId },
+            "The session could not activate the workspace roots. Try resuming it again.",
+          );
+        }
       } else {
-        // A restart of its query starts with these servers.
+        const served = await this.mcpServersOf(
+          sessionId,
+          request,
+          clientOptions(params._meta),
+          session.mcpServersRefused,
+        );
+        await session.setMcpServers(served.configs, served.unserved);
+        const unhooked = this.mcp.sessionServersChanged(
+          sessionId,
+          session.mcpServersRefused ? [] : request.mcpServers,
+        );
+        if (unhooked.length > 0) {
+          this.logger.log(
+            `Session ${sessionId}: the MCP requests of ${unhooked.join(", ")} name no session ` +
+              "until the session's query starts again. The running query started without " +
+              "the hooks that report their tool uses.",
+          );
+        }
         this.restarts.track(sessionId, params);
       }
     } else {
@@ -573,7 +822,10 @@ class V2Agent implements AgentHandle, SessionConnection {
    * subagents (`subagents`), and ends the replay: each replayed child's
    * `replay_complete` (see `SubagentReplay.finish`), then the session's. An
    * AIR client that declared `loadReplayEnd` gets AIR's own mark after it.
-   * All in one synchronous step, as `ReplayHolds.replay` requires.
+   * Then each live child that the history did not have is announced again and
+   * gets its `replay_complete` (see `SessionTasks.unreplayedChildren`), ahead
+   * of what the replay held of it. All in one synchronous step, as
+   * `ReplayHolds.replay` requires.
    */
   private replay(
     session: V2Session,
@@ -582,23 +834,33 @@ class V2Agent implements AgentHandle, SessionConnection {
   ): void {
     const { sessionId } = session;
     this.replays.replay(() => {
-      session.output.replay(
+      replaySessionHistory(
+        (notification) => this.send(notification),
+        session.output,
         messages,
-        subagents?.hooks(session.output, messages),
-        session.tasks.backgroundWork(sessionId),
-        session.tasks.replayedBackground(sessionId),
+        subagents,
+        {
+          background: session.tasks.backgroundWork(sessionId),
+          running: session.tasks.replayedBackground(sessionId),
+          beforeFinish: () => session.replayed(messages),
+        },
       );
-      subagents?.finish();
-      this.send({ sessionId, update: REPLAY_COMPLETE });
       const end = replayEndUpdate(this.clientCapabilities);
       if (end) this.send({ sessionId, update: end });
+      const unreplayed = session.tasks.unreplayedChildren(
+        (child) => subagents?.announced(child) === true,
+        this.replays.senders(sessionId),
+      );
+      for (const notification of unreplayed) this.send(notification);
     });
   }
 
   async listSessions(params: v2.ListSessionsRequest): Promise<v2.ListSessionsResponse> {
     if (params.cwd != null && !path.isAbsolute(params.cwd)) {
-      throw RequestError.invalidParams({ cwd: params.cwd }, "`cwd` must be an absolute path");
+      throw RequestError.invalidParams({ cwd: params.cwd }, "cwd must be an absolute path");
     }
+    const indexed = this.sessionIndex.list(params);
+    if (indexed) return indexed;
     const offset = listOffset(params.cursor);
     // One more than a page tells whether a next page exists.
     const stored = await listSessions({
@@ -639,7 +901,7 @@ class V2Agent implements AgentHandle, SessionConnection {
   async sessionStatus({ sessionId }: v2.SessionStatusRequest): Promise<v2.SessionStatusResponse> {
     const session = this.sessions.get(sessionId);
     if (session) return { status: "open", state: session.statusState() };
-    if (this.ownerOfChild(sessionId)) throw restrictedChild(sessionId, "ask the status of");
+    if (this.children.has(sessionId)) throw restrictedChild(sessionId, "ask the status of");
     return savedSessionStatus(sessionId);
   }
 
@@ -657,7 +919,9 @@ class V2Agent implements AgentHandle, SessionConnection {
    * hooks in it, as in every query.
    *
    * It sends no update, and it creates, resumes and changes no session. A
-   * `sessionId` without a stored conversation fails with `-32002`.
+   * `sessionId` without a stored conversation fails with `-32002`. A start
+   * that would fail fails it too, e.g. when Claude Code skipped an invalid
+   * settings file.
    */
   async sessionOptions(params: v2.SessionOptionsRequest): Promise<v2.SessionOptionsResponse> {
     const { sessionId } = params;
@@ -668,7 +932,7 @@ class V2Agent implements AgentHandle, SessionConnection {
     };
     let session: V2Session | undefined;
     if (sessionId != null) {
-      if (this.ownerOfChild(sessionId)) throw restrictedChild(sessionId, "read the options of");
+      if (this.children.has(sessionId)) throw restrictedChild(sessionId, "read the options of");
       // A restart or a resume that runs makes the session active.
       await this.restarts.settled(sessionId);
       await this.startSettled(sessionId);
@@ -676,7 +940,7 @@ class V2Agent implements AgentHandle, SessionConnection {
     }
     const fields = (config: SessionConfig, commands: v2.AvailableCommand[]) => ({
       configOptions: config.options(),
-      // The draft leaves out an empty list.
+      // An omitted list means none, like an empty one.
       ...(commands.length > 0 ? { availableCommands: commands } : {}),
     });
     const listed = (commands: SessionCommands) =>
@@ -694,7 +958,10 @@ class V2Agent implements AgentHandle, SessionConnection {
       persist: false,
     });
     try {
-      return fields(probe.config, await listed(new SessionCommands(probe.query)));
+      return fields(
+        probe.config,
+        await listed(new SessionCommands(probe.query, sessionAdapterOptions(setup).remoteSession)),
+      );
     } finally {
       probe.query.close();
       probe.settings.dispose();
@@ -705,7 +972,11 @@ class V2Agent implements AgentHandle, SessionConnection {
 
   /** Closing is idempotent: a session that is not active closes at once. */
   async closeSession({ sessionId }: v2.CloseSessionRequest): Promise<v2.CloseSessionResponse> {
-    if (this.ownerOfChild(sessionId)) throw restrictedChild(sessionId, "close");
+    if (this.children.has(sessionId)) throw restrictedChild(sessionId, "close");
+    return this.sessionReads.transition(sessionId, "close", () => this.close(sessionId));
+  }
+
+  private async close(sessionId: string): Promise<v2.CloseSessionResponse> {
     // A restart that runs ends first, so the close ends the session it started.
     await this.restarts.closing(sessionId);
     // A resume that runs answers first: the close ends what it started, and
@@ -723,26 +994,24 @@ class V2Agent implements AgentHandle, SessionConnection {
       this.guard.sessionEnded(sessionId);
     }
     this.restarts.closed(sessionId);
+    // After the close's last updates, which name the session's children.
+    this.children.rootClosed(sessionId);
+    this.mcp.sessionClosed(sessionId);
+    this.sessionIndex.onTeardown(sessionId);
     return {};
   }
 
   /** Deleting a session that does not exist succeeds, as v2 asks. */
   async deleteSession({ sessionId }: v2.DeleteSessionRequest): Promise<v2.DeleteSessionResponse> {
-    if (this.ownerOfChild(sessionId)) throw restrictedChild(sessionId, "delete");
-    // A resume that runs, or its start, may make the session live.
-    await this.setupSettled(sessionId);
-    const live = this.sessions.get(sessionId);
-    if (live || this.stopped.has(sessionId)) await this.closeSession({ sessionId });
-    try {
-      // After a `session/set_title` of the session in flight.
-      const remove = () => deleteSession(sessionId, live ? { dir: live.cwd } : undefined);
-      await (this.transcripts ? this.transcripts.exclusive(sessionId, remove) : remove());
-    } catch (error) {
-      // A session without a transcript, such as one never prompted, has nothing to delete.
-      if (error instanceof Error && /not found/i.test(error.message)) return {};
-      throw error;
-    }
-    return {};
+    if (this.children.has(sessionId)) throw restrictedChild(sessionId, "delete");
+    return this.sessionReads.transition(sessionId, "close", async () => {
+      // A resume that runs, or its start, may make the session live.
+      await this.setupSettled(sessionId);
+      const live = this.sessions.get(sessionId);
+      if (live || this.stopped.has(sessionId)) await this.close(sessionId);
+      await this.sessionIndex.delete(sessionId, live?.cwd);
+      return {};
+    });
   }
 
   /**
@@ -753,14 +1022,16 @@ class V2Agent implements AgentHandle, SessionConnection {
   async setTitle(params: v2.SetSessionTitleRequest): Promise<v2.SetSessionTitleResponse> {
     const request = parseRenameSessionRequest(params);
     const { sessionId } = request;
-    if (this.ownerOfChild(sessionId)) throw restrictedChild(sessionId, "retitle");
+    if (this.children.has(sessionId)) throw restrictedChild(sessionId, "retitle");
     // Renamed through the query that runs once a restart or resume settled.
     await this.restarts.settled(sessionId);
     await this.setupSettled(sessionId);
-    const writer = (this.transcripts ??= transcriptWriter(this.logger));
+    const writer = this.sessionIndex.writer();
     for (;;) {
       const session = this.sessions.get(sessionId);
-      const title = await renameSession(writer, request, session?.reports.retitled());
+      const title = await renameSession(writer, request, session?.reports.retitled(), (title) =>
+        this.sessionIndex.clientTitle(title),
+      );
       // A restart or resume started another query of the session while the
       // rename ran: its CLI may hold the old title and write it back, so it
       // is renamed too. A session that only closed took the title already.
@@ -786,7 +1057,7 @@ class V2Agent implements AgentHandle, SessionConnection {
   session(sessionId: string, method: string): V2Session {
     const session = this.sessions.get(sessionId);
     if (session) return session;
-    if (this.ownerOfChild(sessionId)) throw restrictedChild(sessionId, method);
+    if (this.children.has(sessionId)) throw restrictedChild(sessionId, method);
     throw this.inactive(sessionId);
   }
 
@@ -812,8 +1083,10 @@ class V2Agent implements AgentHandle, SessionConnection {
     target: { terminalId: string } | { toolCallId: string },
   ): Promise<Record<string, never>> {
     const root = this.sessions.get(sessionId) ?? this.ownerOfChild(sessionId);
-    if (!root) throw this.inactive(sessionId);
-    if (!(await root.tasks.cancelItem(sessionId, target))) {
+    // A subagent's session is known to the client also when its root's query
+    // ended: it lists nothing then.
+    if (!root && !this.children.has(sessionId)) throw this.inactive(sessionId);
+    if (!root || !(await root.tasks.cancelItem(sessionId, target))) {
       throw "terminalId" in target
         ? RequestError.invalidParams(
             { sessionId, terminalId: target.terminalId },
@@ -827,12 +1100,17 @@ class V2Agent implements AgentHandle, SessionConnection {
     return {};
   }
 
-  /** The root session that `sessionId` is a subagent session of. */
+  /**
+   * The active root session that `sessionId` is a subagent session of.
+   * Undefined also for a child whose root's query ended.
+   */
   private ownerOfChild(sessionId: string): V2Session | undefined {
-    return [...this.sessions.values()].find((session) => session.tasks.hasChild(sessionId));
+    const root = this.children.rootOf(sessionId);
+    return root === undefined ? undefined : this.sessions.get(root);
   }
 
   async dispose(): Promise<void> {
+    this.sessionIndex.dispose();
     await this.restarts.dispose();
     await Promise.all([...this.starting.keys()].map((sessionId) => this.startSettled(sessionId)));
     const sessions = [...this.sessions.values()];
@@ -884,7 +1162,7 @@ class V2Agent implements AgentHandle, SessionConnection {
     });
     return {
       configOptions: session.config.options(),
-      // The draft leaves out an empty list.
+      // An omitted list means none, like an empty one.
       ...(commands.length > 0 ? { availableCommands: commands } : {}),
     };
   }
@@ -933,8 +1211,9 @@ class V2Agent implements AgentHandle, SessionConnection {
     params: v2.NewSessionRequest | v2.ResumeSessionRequest | v2.ForkSessionRequest,
     resume: string | undefined,
     history?: Promise<SessionMessage[]>,
+    options?: StartOptions,
   ): Promise<V2Session> {
-    const start = this.launchSession(sessionId, params, resume, history);
+    const start = this.launchSession(sessionId, params, resume, history, options);
     this.starting.set(sessionId, start);
     const settled = () => {
       if (this.starting.get(sessionId) === start) this.starting.delete(sessionId);
@@ -950,6 +1229,7 @@ class V2Agent implements AgentHandle, SessionConnection {
     resume: string | undefined,
     /** The resumed transcript, when the caller reads it anyway (a replay). */
     history?: Promise<SessionMessage[]>,
+    options?: StartOptions,
   ): Promise<V2Session> {
     const {
       session,
@@ -957,7 +1237,7 @@ class V2Agent implements AgentHandle, SessionConnection {
       config,
       models,
       ...opened
-    } = await this.openQuery(sessionId, params, resume, history);
+    } = await this.openQuery(sessionId, params, resume, history, options);
     session.reports.configure({
       settings: opened.settings,
       configuredSettings: opened.configured,
@@ -979,8 +1259,15 @@ class V2Agent implements AgentHandle, SessionConnection {
       this.promptKeys.set(sessionId, keys);
     }
     keys.queryStarted(resume !== undefined);
-    session.start(q, config, opened.mcpServers, keys, resume !== undefined);
+    session.start(q, config, opened.mcpServers, keys, {
+      resumed: resume !== undefined,
+      mcpServersRefused: opened.mcpServersRefused,
+    });
     this.sessions.set(sessionId, session);
+    // The index can read live state only after this session is registered.
+    this.sessionIndex.onOwnSessionChanged(sessionId);
+    // The bridge hears of no server that the query started without.
+    this.mcp.sessionStarted(sessionId, opened.mcpServersRefused ? [] : opened.request.mcpServers);
     this.stopped.delete(sessionId);
     // A route change during the start did not find this session live.
     this.restarts.track(sessionId, params, {
@@ -1006,6 +1293,26 @@ class V2Agent implements AgentHandle, SessionConnection {
   }
 
   /**
+   * The MCP servers that a query of the session gets for a setup request: the
+   * request's servers (see {@link sdkMcpServers}) and the ones of the client's
+   * SDK options. `refused`: Claude Code refused to start the session's query
+   * with MCP servers, so it gets none, at its start and at a later resume of
+   * the active session (see `refusedMcpServers`).
+   */
+  private async mcpServersOf(
+    sessionId: string,
+    request: { mcpServers: readonly McpServer[] },
+    client: ReturnType<typeof clientOptions>,
+    refused: boolean,
+  ): Promise<SdkMcpServers> {
+    if (refused) {
+      return refusedMcpServers(mcpServerNames(request.mcpServers, client?.mcpServers));
+    }
+    const served = await this.sdkMcpServers(sessionId, request.mcpServers);
+    return { configs: { ...client?.mcpServers, ...served.configs }, unserved: served.unserved };
+  }
+
+  /**
    * Starts the query of a session and builds its config. Its options are the
    * client's `_meta.claudeCode.options` under the ones this core controls.
    * The session is not active yet, and nothing of it goes out. The caller
@@ -1014,6 +1321,9 @@ class V2Agent implements AgentHandle, SessionConnection {
    * `resume`: the stored session that the query resumes, `sessionId` itself
    * but for a `session/options` probe. Without `persist`, Claude Code stores
    * nothing of the query (see {@link sessionOptions}).
+   *
+   * When Claude Code refuses to start with the session's MCP servers, the
+   * query starts without them (see `startAroundRefusedMcpServers`).
    */
   private async openQuery(
     sessionId: string,
@@ -1021,12 +1331,38 @@ class V2Agent implements AgentHandle, SessionConnection {
     resume: string | undefined,
     /** The resumed transcript, when the caller reads it anyway (a replay). */
     history?: Promise<SessionMessage[]>,
-    { persist = true } = {},
+    { persist = true, permissionMode }: { persist?: boolean } & StartOptions = {},
+  ) {
+    const names = mcpServerNames(params.mcpServers, clientOptions(params._meta)?.mcpServers);
+    return startAroundRefusedMcpServers(names.length > 0, (withoutMcpServers) =>
+      this.startQuery(sessionId, params, resume, history, persist, withoutMcpServers, {
+        permissionMode,
+      }),
+    );
+  }
+
+  /**
+   * One start of {@link openQuery}. `mcpServersRefused`: Claude Code refused
+   * the start with the session's MCP servers, so this one is without them.
+   */
+  private async startQuery(
+    sessionId: string,
+    params: v2.NewSessionRequest | v2.ResumeSessionRequest | v2.ForkSessionRequest,
+    resume: string | undefined,
+    history: Promise<SessionMessage[]> | undefined,
+    persist: boolean,
+    mcpServersRefused: boolean,
+    { permissionMode }: StartOptions = {},
   ) {
     const request = await validatedSetup(params);
     const client = clientOptions(params._meta);
-    const served = await this.sdkMcpServers(sessionId, request.mcpServers);
-    const mcpServers = { ...client?.mcpServers, ...served.configs };
+    // A resume stops at a pending rewind point, or the dropped turns come back.
+    // The `session/options` probe (`persist: false`) leaves the transcript and
+    // `rewind.json` alone.
+    const resumeSessionAt =
+      resume !== undefined && persist ? await prepareRewoundResume(resume, this.logger) : undefined;
+    const served = await this.mcpServersOf(sessionId, request, client, mcpServersRefused);
+    const mcpServers = served.configs;
     // After a provider change that is still listing its models.
     await this.auth.routeSettled();
     // The resumed transcript's last model and mode.
@@ -1050,10 +1386,12 @@ class V2Agent implements AgentHandle, SessionConnection {
       settings.getSettings().permissions?.disableBypassPermissionsMode !== "disable" &&
       client?.allowDangerouslySkipPermissions !== false;
     const allowAuto = !autoModeDisabled(settings.getSettings());
+    const spawnSettings = settings.getSettings();
     const { mode, builtInDefault } = resolveInitialPermissionMode(
       {
+        explicit: permissionMode,
         resumed: resumed?.permissionMode,
-        defaultMode: settings.getSettings().permissions?.defaultMode,
+        defaultMode: spawnSettings.permissions?.defaultMode,
       },
       this.logger,
       { allowBypass, allowAuto },
@@ -1086,9 +1424,27 @@ class V2Agent implements AgentHandle, SessionConnection {
       input,
       perTaskStopAffordance,
       additionalDirectories,
+      sessionAdapterOptions(params),
     );
     const elicitationOptions = session.elicitations.queryOptions();
     const subagent = subagentHooks((input) => session.tasks.subagentHook(input));
+    // None for a query without `acp` servers. A resume cannot give a running
+    // query these hooks (see `McpOverAcp.sessionServersChanged`).
+    const mcpToolUse = this.mcp.toolUseHooks(
+      sessionId,
+      mcpServersRefused ? [] : request.mcpServers,
+      {
+        childSessions: true,
+        reporting: (agentId) => session.tasks.childSession(agentId),
+        // A subagent's child session has its agent id (see `tasks.ts`).
+        childSessionId: (agentId) => agentId,
+        definesAgent: (name) => session.tasks.configs.definesAgent(name),
+      },
+    );
+    // Claude Code applies the env of settings.json after the process env: the
+    // route goes into the programmatic settings too. The allowlist of the
+    // session models reads the same settings (`sessionModels`).
+    const querySettings = sessionSettings(configured, routing.settings, settings);
     const options: Options = {
       systemPrompt: sessionSystemPrompt(clientPrompt, params._meta?.systemPrompt),
       settingSources: ["user", "project", "local"],
@@ -1105,21 +1461,13 @@ class V2Agent implements AgentHandle, SessionConnection {
       // Before the client's options: its own `mcpServersDelivery` and
       // `settingsDelivery` win.
       ...cliDelivery(client?.extraArgs),
+      // Before the client's options: its `false` wins.
+      ...AUTO_MODE_ASKS,
       ...client,
       // The checkpoints that AIR's file-change reports read (see
       // `file-changes.ts`), only for a client that declared them, as on v1.
       ...(this.air.fileChangeReport ? { enableFileCheckpointing: true } : {}),
-      // Claude Code applies the env of settings.json after the process env:
-      // the route goes into the programmatic settings too.
-      ...(routing.settings
-        ? {
-            settings: {
-              ...configured,
-              ...routing.settings,
-              env: { ...configured?.env, ...routing.settings.env },
-            },
-          }
-        : configured && { settings: configured }),
+      ...(querySettings && { settings: querySettings }),
       cwd: request.cwd,
       additionalDirectories,
       includePartialMessages: true,
@@ -1148,11 +1496,21 @@ class V2Agent implements AgentHandle, SessionConnection {
         // A subagent's `cwd` (such as its worktree) and configuration, from its hooks.
         SubagentStart: [subagent.SubagentStart],
         SubagentStop: [subagent.SubagentStop],
-        PostToolUseFailure: [subagent.PostToolUseFailure],
-        // An Edit or Write shows its exact patch before it runs.
-        PreToolUse: [subagent.PreToolUse, fileChangePreviewHook(session, this.logger)],
+        PostToolUseFailure: [
+          subagent.PostToolUseFailure,
+          ...(mcpToolUse ? [mcpToolUse.PostToolUseFailure] : []),
+        ],
+        // An Edit or Write shows its exact patch before it runs. The tool use
+        // of an `acp` server's tool is recorded for the `mcp/message` requests
+        // that it sends.
+        PreToolUse: [
+          subagent.PreToolUse,
+          fileChangePreviewHook(session, this.logger),
+          ...(mcpToolUse ? [mcpToolUse.PreToolUse] : []),
+        ],
         PostToolUse: [
           subagent.PostToolUse,
+          ...(mcpToolUse ? [mcpToolUse.PostToolUse] : []),
           {
             hooks: [
               createPostToolUseHook({ onEnterPlanMode: async () => session.modeChanged("plan") }),
@@ -1175,6 +1533,7 @@ class V2Agent implements AgentHandle, SessionConnection {
         ...STARTUP_FAILURE_RESULTS_ENV,
       },
       ...(resume !== undefined ? { resume } : { sessionId }),
+      ...(resumeSessionAt !== undefined ? { resumeSessionAt } : {}),
       ...(persist ? {} : { persistSession: false }),
     };
     let q: Query;
@@ -1202,6 +1561,27 @@ class V2Agent implements AgentHandle, SessionConnection {
       }
       throw startupFailureError(error) ?? error;
     }
+    if (routing.settings) {
+      // Before a request of the session reaches the provider.
+      try {
+        await applyProviderRoute(q, routing.settings);
+      } catch (error) {
+        q.close();
+        settings.dispose();
+        throw error;
+      }
+    }
+    // From here on the settings include the policy Claude Code applies, which
+    // the host resolver can miss (see `followCliPolicy`). The bypass flag stays
+    // as it was decided before the query started. The mode is decided again:
+    // `SessionConfig.start` sets it on the query below.
+    const cliSettings = await followQueryPolicy(q, settings, this.logger);
+    const startMode = startModeUnderPolicy(
+      { allowBypass, allowAuto, mode, builtInDefault },
+      { explicit: permissionMode, resumed: resumed?.permissionMode },
+      { atStart: spawnSettings, withPolicy: settings.getSettings() },
+      this.logger,
+    );
     authStarted(sessionId, initialization.account);
     try {
       this.guard.sessionStarted(sessionId, initialization.account, settings.getApiKeyHelper());
@@ -1212,6 +1592,9 @@ class V2Agent implements AgentHandle, SessionConnection {
     }
     // For the description of a child's agent type in its configuration.
     session.tasks.configs.configureAgents(customAgents(initialization.agents ?? []));
+    // Read again for every query, so a restart's new query starts it too,
+    // unless the user turned it off (`restarts.ts` carries that over).
+    session.setRemoteControlAtStartup(startsWithRemoteControl(initialization));
     let models;
     try {
       models = await sessionModels(
@@ -1223,7 +1606,8 @@ class V2Agent implements AgentHandle, SessionConnection {
         resumed,
         sessionId,
         this.logger,
-        configured,
+        querySettings,
+        cliSettings,
       );
     } catch (error) {
       // Claude Code refused a fresh session's model pin.
@@ -1233,13 +1617,14 @@ class V2Agent implements AgentHandle, SessionConnection {
     }
     // A failed sync of the mode is logged (`SessionModeManager.initialize`),
     // and a failed read of the agents or of ultracode leaves them out. Only
-    // the effort that `recommendedValue` sets can fail the start.
+    // the effort that `recommendedValue` sets, and settings files that Claude
+    // Code skipped, can fail the start.
     let config;
     try {
       config = await SessionConfig.start(
         sessionId,
         q,
-        { mode, builtInDefault, allowBypass, allowAuto },
+        { ...startMode, startedIn: mode },
         models.models,
         models.modelInfos,
         models.currentModelInfo,
@@ -1251,7 +1636,9 @@ class V2Agent implements AgentHandle, SessionConnection {
           client,
           effortSettings: () => mergeEffortSettings(settings.getSettings(), configured),
           recommendedValue: this.air.recommendedValue,
+          airClient: this.air.client,
           narrowsModels: routing.narrowsModels,
+          modelSelection: { settings, configured, resumedModel: resumed?.model },
         },
         (notification) => session.output.emitV1([notification]),
         this.logger,
@@ -1259,6 +1646,11 @@ class V2Agent implements AgentHandle, SessionConnection {
     } catch (error) {
       q.close();
       settings.dispose();
+      // A live session under this id keeps its entries.
+      if (!this.sessions.has(sessionId)) {
+        this.auth.sessionEnded(sessionId);
+        this.guard.sessionEnded(sessionId);
+      }
       throw error;
     }
     return {
@@ -1272,6 +1664,7 @@ class V2Agent implements AgentHandle, SessionConnection {
       request,
       mcpServers,
       unservedMcpServers: served.unserved,
+      mcpServersRefused,
       routeGeneration,
     };
   }
@@ -1291,11 +1684,11 @@ async function validatedSetup(
   clientSystemPrompt(request.systemPrompt);
   const { cwd } = request;
   if (!path.isAbsolute(cwd)) {
-    throw RequestError.invalidParams({ cwd }, `\`cwd\` must be an absolute path, not ${cwd}`);
+    throw RequestError.invalidParams({ cwd }, `cwd must be an absolute path, not ${cwd}`);
   }
   const stat = await fs.stat(cwd).catch(() => undefined);
   if (!stat?.isDirectory()) {
-    throw RequestError.invalidParams({ cwd }, `\`cwd\` is not a directory: ${cwd}`);
+    throw RequestError.invalidParams({ cwd }, `cwd is not a directory: ${cwd}`);
   }
   for (const directory of request.additionalDirectories ?? []) {
     if (!path.isAbsolute(directory)) {
@@ -1315,7 +1708,7 @@ async function validatedSetup(
 async function storedPromptIds(sessionId: string, cwd: string, logger: Logger): Promise<string[]> {
   const messages = await readHistoryAcrossCompactions(
     sessionId,
-    await getSessionMessages(sessionId, { dir: cwd }),
+    await cutAtRewindPoint(sessionId, await getSessionMessages(sessionId, { dir: cwd }), logger),
     logger,
     cwd,
   );
@@ -1329,7 +1722,7 @@ function assertCwdOf(session: V2Session, cwd: string, action: string): void {
   if (cwd === session.cwd) return;
   throw RequestError.invalidParams(
     { cwd },
-    `Session ${session.sessionId} works in ${session.cwd}: ${action} with that \`cwd\``,
+    `Session ${session.sessionId} works in ${session.cwd}: ${action} with that cwd`,
   );
 }
 

@@ -1,9 +1,13 @@
 import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
 import {
+  closeSync,
+  fstatSync,
+  statSync,
+  futimesSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   rmSync,
-  statSync,
   symlinkSync,
   utimesSync,
   writeFileSync,
@@ -808,6 +812,21 @@ describe("Bash terminal output", () => {
         ],
       });
       expect(update._meta).toBeUndefined();
+    });
+
+    it("should lengthen the console fence when the output contains a fence", () => {
+      const toolResult = makeBashResult("```tasks\nnot done\n```\nafter the block\n", "", 0);
+      const update = toolUpdateFromToolResult(toolResult, bashToolUse, false);
+
+      expect(update.content).toEqual([
+        {
+          type: "content",
+          content: {
+            type: "text",
+            text: "````console\n```tasks\nnot done\n```\nafter the block\n````",
+          },
+        },
+      ]);
     });
 
     it("should return no content with _meta when supportsTerminalOutput is true", () => {
@@ -2620,6 +2639,74 @@ describe("toolInfoFromToolUse - ReportFindings", () => {
       input: { findings: [] },
     };
     expect(toolInfoFromToolUse(noFindings, false).title).toBe("Report findings: none found");
+  });
+});
+
+describe("toolUpdateFromToolResult - ReportFindings", () => {
+  it("keeps the findings list instead of the acknowledgement text", () => {
+    const toolUse = {
+      name: "ReportFindings",
+      id: "toolu_findings_result",
+      input: {
+        findings: [
+          {
+            file: "src/foo.ts",
+            line: 42,
+            summary: "Off-by-one in loop bound",
+            failure_scenario: "Empty array → index out of bounds crash",
+          },
+          {
+            file: "src/bar.ts",
+            summary: "Unhandled promise rejection",
+            failure_scenario: "Network failure → unhandled rejection",
+          },
+        ],
+      },
+    };
+    const toolResult: ToolResultBlockParam = {
+      type: "tool_result",
+      tool_use_id: "toolu_findings_result",
+      content: "2 findings reported.",
+    };
+
+    const update = toolUpdateFromToolResult(toolResult, toolUse, false);
+
+    expect(update.content).toEqual([
+      {
+        type: "content",
+        content: { type: "text", text: "**src/foo.ts:42** — Off-by-one in loop bound" },
+      },
+      {
+        type: "content",
+        content: { type: "text", text: "**src/bar.ts** — Unhandled promise rejection" },
+      },
+    ]);
+  });
+
+  it("carries no content when there are no findings to keep", () => {
+    const toolUse = {
+      name: "ReportFindings",
+      id: "toolu_findings_empty",
+      input: { findings: [] },
+    };
+    const toolResult: ToolResultBlockParam = {
+      type: "tool_result",
+      tool_use_id: "toolu_findings_empty",
+      content: "0 findings reported.",
+    };
+
+    expect(toolUpdateFromToolResult(toolResult, toolUse, false)).toEqual({});
+  });
+
+  it("does not throw when the input is undefined", () => {
+    const toolUse = { name: "ReportFindings", id: "toolu_findings_undef_result", input: undefined };
+    const toolResult: ToolResultBlockParam = {
+      type: "tool_result",
+      tool_use_id: "toolu_findings_undef_result",
+      content: "0 findings reported.",
+    };
+
+    expect(toolUpdateFromToolResult(toolResult, toolUse, false)).toEqual({});
   });
 });
 
@@ -4853,6 +4940,17 @@ describe("Skill tool rendering", () => {
       expect(skillMeta("reviewer:audit", root).path).toBe(file);
     });
 
+    it("does not resolve a scoped name to an unscoped skill with the same trailing name", () => {
+      const file = writeSkill(".claude/skills/foo");
+      expect(skillMeta("plugin:foo", root).path).toBeUndefined();
+      expect(skillMeta("foo", root).path).toBe(file);
+    });
+
+    it("does not resolve a scoped name to an unscoped skill declaring the trailing name", () => {
+      writeSkill(".agents/skills/other", "foo");
+      expect(skillMeta("plugin:foo", root).path).toBeUndefined();
+    });
+
     it("omits the path when no known layout holds the skill", () => {
       const meta = skillMeta("nonexistent", root);
       expect(meta).toEqual({ name: "nonexistent" });
@@ -4920,23 +5018,26 @@ describe("Skill tool rendering", () => {
 
     it("picks up a rewrite that restored the modification time of the file", () => {
       const file = writeSkill(".claude/skills/commits", "commits");
-      const stamp = new Date(Math.floor(Date.now() / 1000) * 1000);
-      utimesSync(file, stamp, stamp);
-      const before = statSync(file).mtimeMs;
-      expect(skillMeta("renamed", root).path).toBeUndefined();
-      // An inode change time advances only with the kernel's clock tick, so a rewrite in the tick
-      // of the first read would leave no trace at all.
-      const { ctimeMs } = statSync(file);
-      const probe = path.join(root, "ctime-probe");
-      do {
-        writeFileSync(probe, "");
-      } while (statSync(probe).ctimeMs <= ctimeMs);
-      // The rename keeps the length of the file, so only the inode change time tells the two apart.
-      writeFileSync(file, "---\nname: renamed\n---\n# skill\n");
-      // `git checkout`, `cp -p`, and a filesystem of one-second time resolution all leave the same trace.
-      utimesSync(file, stamp, stamp);
-      expect(statSync(file).mtimeMs).toBe(before);
-      expect(skillMeta("renamed", root).path).toBe(file);
+      const fd = openSync(file, "r+");
+      try {
+        const stamp = new Date(Math.floor(Date.now() / 1000) * 1000);
+        futimesSync(fd, stamp, stamp);
+        const { mtimeMs, size, ctimeMs } = fstatSync(fd);
+        expect(skillMeta("renamed", root).path).toBeUndefined();
+
+        // Wait for the filesystem clock to advance so the rewrite changes ctime.
+        const probe = path.join(root, "ctime-probe");
+        do {
+          writeFileSync(probe, "");
+        } while (statSync(probe).ctimeMs <= ctimeMs);
+        // With the same size and mtime, only ctime can invalidate the cached name.
+        writeFileSync(fd, "---\nname: renamed\n---\n# skill\n");
+        futimesSync(fd, stamp, stamp);
+        expect(fstatSync(fd)).toMatchObject({ mtimeMs, size });
+        expect(skillMeta("renamed", root).path).toBe(file);
+      } finally {
+        closeSync(fd);
+      }
     });
 
     it("resolves a user-level skill by its declared name", () => {
@@ -4986,6 +5087,25 @@ describe("Skill tool rendering", () => {
       const added = writeSkill(".claude/skills/later", "second");
       expect(resolveSkillPath("second", root, scans)).toBeUndefined();
       expect(resolveSkillPath("second", root)).toBe(added);
+    });
+
+    // The marketplaces listing is loop-invariant for one pass, so it is
+    // listed once for the whole pass rather than once per scoped command.
+    it("lists the marketplaces once for the whole resolution pass", () => {
+      const scans: SkillScanCache = new Map();
+      writeSkill(".claude/plugins/marketplaces/official/plugins/reviewer/skills/auditor", "audit");
+      expect(resolveSkillPath("reviewer:audit", root, scans)).toBe(
+        path.join(
+          root,
+          ".claude/plugins/marketplaces/official/plugins/reviewer/skills/auditor/SKILL.md",
+        ),
+      );
+      const added = writeSkill(
+        ".claude/plugins/marketplaces/other/plugins/helper/skills/fixer",
+        "fix",
+      );
+      expect(resolveSkillPath("helper:fix", root, scans)).toBeUndefined();
+      expect(resolveSkillPath("helper:fix", root)).toBe(added);
     });
 
     describe("frontmatter", () => {

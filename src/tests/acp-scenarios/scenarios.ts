@@ -39,7 +39,8 @@ const hookHeartbeat = (event: "PreToolUse" | "PostToolUse", toolUseId: string, u
   session_id: activeSdkSessionId(),
 });
 
-/** Project settings that make ExitPlanMode offer clearing the context. */
+/** Project settings with which Claude Code offers clearing the context on plan
+ *  approval. The adapter offers no such option. */
 const CLEAR_CONTEXT_SETTINGS = JSON.stringify({ showClearContextOnPlanAccept: true });
 
 export const SCENARIOS: Scenario[] = [
@@ -975,7 +976,7 @@ export const SCENARIOS: Scenario[] = [
   },
   {
     name: "exit-plan-approve",
-    // Claude Code offers clearing the context only with this setting on.
+    // The adapter offers no clearing of the context, even with this setting on.
     files: { ".claude/settings.json": CLEAR_CONTEXT_SETTINGS },
     turns: [
       async function* (ctx) {
@@ -995,7 +996,7 @@ export const SCENARIOS: Scenario[] = [
   },
   {
     name: "exit-plan-reject",
-    // Claude Code offers clearing the context only with this setting on.
+    // The adapter offers no clearing of the context, even with this setting on.
     files: { ".claude/settings.json": CLEAR_CONTEXT_SETTINGS },
     permission: "reject_once",
     turns: [
