@@ -2619,39 +2619,50 @@ describe("usage Markdown", () => {
       },
     } as unknown as AcpClient;
     const accountLimits = () =>
-      notifications.filter((notification) => notification.method === "_claude/accountLimits");
+      notifications.filter((notification) => notification.method.endsWith("/accountLimits"));
     return { client, updates, accountLimits };
   };
 
-  it("publishes the account limits after a turn without delaying its response", async () => {
-    const { client, updates, accountLimits } = recordingClient();
-    const agent = new ClaudeAcpAgent(client, { log: () => {}, error: () => {} });
-    modelTurn(agent);
-    let release: (value: typeof usageResponse) => void = () => {};
-    const getUsage = vi.fn(
-      () => new Promise<typeof usageResponse>((resolve) => (release = resolve)),
-    );
-    agent.sessions["test-session"].query.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET =
-      getUsage as never;
+  it.each([
+    { shared: true, method: "_openaide/accountLimits" },
+    { shared: false, method: "_claude/accountLimits" },
+  ])(
+    "publishes only $method after a turn without delaying its response",
+    async ({ shared, method }) => {
+      const { client, updates, accountLimits } = recordingClient();
+      const agent = new ClaudeAcpAgent(client, { log: () => {}, error: () => {} });
+      if (shared) await initializeClient(agent, { _meta: { openaide: { accountLimits: true } } });
+      modelTurn(agent);
+      let release: (value: typeof usageResponse) => void = () => {};
+      const getUsage = vi.fn(
+        () => new Promise<typeof usageResponse>((resolve) => (release = resolve)),
+      );
+      agent.sessions[
+        "test-session"
+      ].query.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET = getUsage as never;
 
-    const response = await agent.prompt({
-      sessionId: "test-session",
-      prompt: [{ type: "text", text: "hello" }],
-    });
+      const response = await agent.prompt({
+        sessionId: "test-session",
+        prompt: [{ type: "text", text: "hello" }],
+      });
 
-    expect(response.stopReason).toBe("end_turn");
-    expect(getUsage).toHaveBeenCalledOnce();
-    expect(accountLimits()).toHaveLength(0);
+      expect(response.stopReason).toBe("end_turn");
+      expect(getUsage).toHaveBeenCalledOnce();
+      expect(accountLimits()).toHaveLength(0);
 
-    release(usageResponse);
-    await vi.waitFor(() => expect(accountLimits()).toHaveLength(1));
-    expect(accountLimits()[0]!.params).toEqual({ accountLimits: expectedAccountLimits });
-    // The limits ride on the connection: no session update carries them, so a
-    // client's context usage for the session is left as the turn reported it.
-    expect(
-      updates.filter((update) => update.update._meta?.["_claude/accountLimits"] !== undefined),
-    ).toHaveLength(0);
-  });
+      release(usageResponse);
+      await vi.waitFor(() => expect(accountLimits()).toHaveLength(1));
+      expect(accountLimits()[0]).toEqual({
+        method,
+        params: { accountLimits: expectedAccountLimits },
+      });
+      // The limits ride on the connection: no session update carries them, so a
+      // client's context usage for the session is left as the turn reported it.
+      expect(
+        updates.filter((update) => update.update._meta?.["_claude/accountLimits"] !== undefined),
+      ).toHaveLength(0);
+    },
+  );
 
   it("publishes no account limits when the read fails or plan limits do not apply", async () => {
     for (const getUsage of [
@@ -2750,9 +2761,11 @@ describe("usage Markdown", () => {
     // ACP SDK 2 rejects any request before `initialize`.
     await peer.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
 
-    expect(await peer.request<unknown, unknown>("_claude/accountLimits/read", {})).toEqual({
-      accountLimits: expectedAccountLimits,
-    });
+    for (const method of ["_openaide/accountLimits/read", "_claude/accountLimits/read"]) {
+      expect(await peer.request<unknown, unknown>(method, {})).toEqual({
+        accountLimits: expectedAccountLimits,
+      });
+    }
 
     await (agent as unknown as { client: AcpClient }).client.extNotification(
       "_claude/accountLimits",

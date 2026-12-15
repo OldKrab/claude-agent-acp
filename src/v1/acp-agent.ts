@@ -363,7 +363,8 @@ import {
 import { AGENT_CONFIG_ID, DEFAULT_AGENT_ID } from "../session-config-ids.js";
 import {
   ACCOUNT_LIMITS_READ_METHOD,
-  ACCOUNT_LIMITS_UPDATE_METHOD,
+  LEGACY_ACCOUNT_LIMITS_READ_METHOD,
+  sendAccountLimits,
   type AccountLimits,
   type AccountLimitsReadResponse,
   readAccountLimits,
@@ -2357,7 +2358,7 @@ export class ClaudeAcpAgent {
   private accountLimitsRead?: Promise<AccountLimits | null>;
 
   /**
-   * `_claude/accountLimits/read` — the plan windows right now, for a client
+   * `_openaide/accountLimits/read` — the plan windows right now, for a client
    * that has no turn to wait for. `accountLimits` is null when plan limits do
    * not apply or the read failed.
    *
@@ -2376,6 +2377,8 @@ export class ClaudeAcpAgent {
     const session = Object.values(this.sessions).find(
       (candidate) => !candidate.abortController.signal.aborted,
     );
+    const source = session ? "session" : "standalone";
+    this.logger.log("accountLimits.read", { phase: "start", source, attempt: 1 });
     const read = (
       session
         ? readAccountLimits(session.query, session.abortController.signal, this.logger)
@@ -2384,9 +2387,13 @@ export class ClaudeAcpAgent {
             this.logger,
           )
     ).then((limits) => {
-      this.logger.log(
-        `[accountLimits/read] source=${session ? "session" : "standalone"} outcome=${limits ? "read" : "none"} ms=${Date.now() - started}`,
-      );
+      this.logger.log("accountLimits.read", {
+        phase: "terminal",
+        source,
+        attempt: 1,
+        outcome: limits ? "read" : "none",
+        durationMs: Date.now() - started,
+      });
       return limits;
     });
     this.accountLimitsRead = read;
@@ -3620,11 +3627,14 @@ export class ClaudeAcpAgent {
       accountLimitsRead = readAccountLimits(session.query, signal, this.logger)
         .then(async (limits) => {
           if (!limits || signal.aborted) return;
-          await this.client.extNotification(ACCOUNT_LIMITS_UPDATE_METHOD, {
-            accountLimits: limits,
-          });
+          await sendAccountLimits(
+            this.client,
+            this.clientCapabilities?._meta?.openaide,
+            limits,
+            this.logger,
+          );
         })
-        .catch((error) => this.logger.error(`Account limits update failed: ${error}`))
+        .catch(() => this.logger.error("accountLimits.update", { errorKind: "read" }))
         .finally(() => {
           accountLimitsRead = undefined;
         });
@@ -11668,7 +11678,11 @@ export function v1AgentApp(
     )
     .onRequest<Record<string, never>, AccountLimitsReadResponse>(
       ACCOUNT_LIMITS_READ_METHOD,
-      // The request takes no parameters; whatever a client sends is ignored.
+      { parse: () => ({}) },
+      () => agent.readAccountLimits(),
+    )
+    .onRequest<Record<string, never>, AccountLimitsReadResponse>(
+      LEGACY_ACCOUNT_LIMITS_READ_METHOD,
       { parse: () => ({}) },
       () => agent.readAccountLimits(),
     );
