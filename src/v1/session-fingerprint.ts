@@ -56,6 +56,7 @@ const OPTION_REBUILDS_SESSION = {
   sessionStoreFlush: true,
   settings: true,
   settingSources: true,
+  settingsDelivery: true,
   skills: true,
   strictMcpConfig: true,
   supportedDialogKinds: true,
