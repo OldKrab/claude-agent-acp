@@ -4,6 +4,9 @@
 # CI calls this to check that every target still builds and starts; the
 # release calls it with `upload: true` and attaches the archives to the GitHub
 # release.
+#
+# macOS ARM is checked by macos-arm.yml instead: GitHub often has no machine for
+# it, and that must not fail CI, whose success on `main` updates OpenAIDE.
 name: Binaries
 
 on:
@@ -50,9 +53,6 @@ jobs:
           - target: bun-darwin-x64
             runner: macos-15-intel
             archive: claude-agent-acp-darwin-x64.zip
-          - target: bun-darwin-arm64
-            runner: macos-15
-            archive: claude-agent-acp-darwin-arm64.zip
           - target: bun-windows-x64
             runner: windows-latest
             archive: claude-agent-acp-windows-x64.zip
