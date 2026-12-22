@@ -59,8 +59,8 @@ export function isRemoteSession(clientExtraArgs: Options["extraArgs"]): boolean 
  *   request at launch, and the SDK sends its MCP servers in the flag for the
  *   same reason.
  *
- * The SDK reads `settingsDelivery` (0.3.328) but does not declare it in
- * `sdk.d.ts`, so nothing fails to compile if a later SDK drops it. The v2
+ * The SDK reads `settingsDelivery` since 0.3.328 and declares it in
+ * `sdk.d.ts` since 0.3.345, where `'argv'` is still the default. The v2
  * integration tests check the delivery against the real CLI.
  *
  * `mcpServersDelivery` is set although `'initialize'` is the SDK's default

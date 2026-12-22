@@ -1,0 +1,52 @@
+# Builds the macOS ARM executable and checks that it starts on that platform.
+#
+# This is separate from CI because GitHub often has no macOS ARM machine
+# available and then cancels the job before its first step. openaide-update.yml
+# waits only for CI, so a shortage here does not hold back OpenAIDE's adapter
+# update. A real failure does not hold it back either: look at the log, and rerun
+# the job if it never got a machine.
+name: macOS ARM
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: "macos-arm-${{ github.ref }}"
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: Binary (bun-darwin-arm64)
+    runs-on: macos-15
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: "lts/*"
+          check-latest: true
+          cache: "npm"
+
+      # Unpinned for the same reason as in binaries.yml.
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: latest
+
+      - run: npm ci --ignore-scripts
+
+      - name: Build
+        run: node scripts/build-binary.mjs --target bun-darwin-arm64
+
+      - name: Smoke test
+        run: node scripts/smoke-binary.mjs
